@@ -263,6 +263,9 @@ ALLOWED_METHODS: set[str] = {
     "reset_subscription",
     "refresh_subscription_details",
     "check_subscriptions",
+    "redownload_subscriptions",
+    "get_local_autofix",
+    "set_local_autofix",
     # Extension health (read-only, plus a counter reset), and each
     # extension's own manifest `serviceHealth` checks (read-only GETs to the
     # URLs the installed manifests declare).
@@ -418,6 +421,11 @@ EXTENSION_SETTINGS_ADMIN_METHODS = {
 #       uses the browser engine. The one way to play on the server is
 #       Mornye Connect's server speaker (core/connect/speaker.py): off until
 #       an admin turns it on, and offered to admin accounts only.
+#
+#   read_clipboard
+#       Backs the desktop window's right-click Paste (js/menus.js). Over
+#       --web it would read the clipboard of the machine running Mornye; a
+#       browser has its own right-click menu, so the shim never needs it.
 #
 #   set_now_playing / get_discord_presence / save_discord_presence /
 #   get_lastfm / save_lastfm / connect_lastfm / disconnect_lastfm /
@@ -1698,11 +1706,17 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
         scheduler = api._start_subscription_scheduler(
             (lambda owner: registry.get(owner or None)) if multiuser else None
         )
+        # Fix Local Files' scheduled check of the download folder. One folder
+        # per instance: multi-user accounts each have their own, so there it
+        # runs only from a scan the account starts itself.
+        autofix_stop = None if multiuser else api._start_local_autofix_scheduler()
         yield
         # Everything else here is process-lifetime state (threads, in-memory
         # sessions/queue) that dies with the process anyway; the scheduler is
         # stopped so an app torn down in-process stops checking.
         await run_in_threadpool(scheduler.stop)
+        if autofix_stop is not None:
+            autofix_stop.set()
 
     app = FastAPI(title="Mornye Web", lifespan=_lifespan)
     app.state.shared_api = app_state_api
@@ -1782,7 +1796,54 @@ def _register_subsonic(app: FastAPI, api: MornyeAPI) -> None:
 
     # Registered before the frontend: its StaticFiles mount at "/" would
     # otherwise answer /rest/... with a 404.
-    app.include_router(build_subsonic_router(roots))
+    app.include_router(
+        build_subsonic_router(roots, on_demand=_subsonic_on_demand(app, api, roots))
+    )
+
+
+def _subsonic_on_demand(app: FastAPI, api: MornyeAPI, roots):
+    """Spotify tracks in Subsonic searches, downloaded when played
+    (webapi/subsonic_on_demand.py). None unless MORNYE_SUBSONIC_ON_DEMAND
+    is on."""
+    from .webapi import subsonic_on_demand
+
+    if not subsonic_on_demand.enabled():
+        return None
+
+    from .api_mixins.search import search_metadata_async
+    from .core import subsonic as sub
+    from .core.config import DownloadRequest
+
+    async def download(spotify_id: str) -> str | None:
+        # The download a POST /api/v1/downloads of the track's link runs:
+        # into the download folder, with the saved folder layout and
+        # filename format, through the installed extensions.
+        config = queued_url_config({}, api.download_dir, api.load_settings())
+        request = DownloadRequest(
+            sources=[f"https://open.spotify.com/track/{spotify_id}"],
+            config=config,
+        )
+        service = app.state.application_download_service
+        # Its own loop on a worker thread, like the queued REST downloads:
+        # the engine blocks in places, and /rest keeps answering meanwhile.
+        report = await asyncio.to_thread(asyncio.run, service.download(request))
+        found = [r.file_path for r in report.succeeded if r.file_path] + [
+            s.file_path for s in report.skipped if s.file_path
+        ]
+        if not found:
+            reasons = "; ".join(f.reason for f in report.failed if f.reason)
+            logger.warning(
+                "[subsonic] on-demand download of %s failed: %s",
+                spotify_id,
+                reasons or "no provider matched",
+            )
+            return None
+        # The next library listing has it as an ordinary song.
+        sub.start_scan(roots())
+        return found[0]
+
+    logger.info("[subsonic] on-demand Spotify tracks are on")
+    return subsonic_on_demand.OnDemand(search_metadata_async, download)
 
 
 def _warn_if_exposed(host: str, token: str | None) -> None:

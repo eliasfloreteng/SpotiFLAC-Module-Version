@@ -100,7 +100,7 @@ from ..core.transcode import (
     result_format_for,
     transcoded_file_exists,
 )
-from ..core.url_utils import url_host_has_label, url_host_matches
+from ..core.url_utils import url_host_matches
 from .post_processing import PostProcessingService, apply_post_processing
 from .download_worker import ApplicationDownloadWorker
 from .batch_finalizer import BatchFinalizer
@@ -205,6 +205,12 @@ class DownloadOptions:
     # the extension does not declare is ignored.
     extension_quality: dict[str, str] = field(default_factory=dict)
     allow_fallback: bool = True
+    #: True while a strict pass is one of the quality tiers that fallback
+    #: walks (Hi-Res from every service, then Lossless): fallback is on, the
+    #: pass is strict only so a 16-bit file cannot win over a 24-bit one from
+    #: the next service. A file below that tier is then an expected answer,
+    #: not a provider failure (issue #300).
+    quality_tier_pass: bool = False
     preferred_service: str | None = None
     fallback_services: bool = True
     inter_track_delay_s: float = 1.0
@@ -1315,7 +1321,9 @@ async def _download_by_tier_async(
             metadata,
             output_dir,
             pass_providers,
-            replace(opts, quality=tier, allow_fallback=last),
+            replace(
+                opts, quality=tier, allow_fallback=last, quality_tier_pass=not last
+            ),
             position,
             is_album,
         )
@@ -1412,19 +1420,36 @@ async def _reject_quality_downgrade_async(
         return result
 
     wanted = normalize_quality(opts.quality)
-    logger.warning(
-        "[%s] Quality below requested (%s, wanted %s) and fallback is off",
+    reason = _strict_reason(opts)
+    log = logger.info if opts.quality_tier_pass else logger.warning
+    log(
+        "[%s] Quality below requested (%s, wanted %s): %s",
         provider.name,
         delivered[1],
         wanted,
+        reason,
     )
     with contextlib.suppress(OSError):
         Path(result.file_path).unlink()
     return DownloadResult.fail(
         provider.name,
-        f"Quality below requested: got {delivered[1]}, wanted {wanted} "
-        "(quality fallback is off)",
+        f"Quality below requested: got {delivered[1]}, wanted {wanted} ({reason})",
     )
+
+
+def _strict_reason(opts: Any) -> str:
+    """Why a strict pass discards a lower-quality file, in the user's terms."""
+    if getattr(opts, "quality_tier_pass", False):
+        return "trying the other services at this quality before a lower one"
+    return "quality fallback is off"
+
+
+def _is_tier_miss(opts: Any, error: str | None) -> bool:
+    """A strict tier pass where the provider simply lacks that tier: an
+    expected step of quality fallback, not a provider failure."""
+    return bool(getattr(opts, "quality_tier_pass", False)) and str(
+        error or ""
+    ).startswith("Quality below requested")
 
 
 async def _record_provider_outcome(
@@ -1489,7 +1514,7 @@ async def _download_one_pass_async(
     download_one_async(), when a Hi-Res file turns out to be upsampled and
     is fetched again at LOSSLESS.
     """
-    from ..core import provider_cooldown
+    from ..core import provider_circuit, provider_cooldown
 
     stop_event = asyncio.Event()
     DownloadManager()
@@ -1509,7 +1534,7 @@ async def _download_one_pass_async(
             return DownloadResult.fail(
                 "none",
                 f"No enabled provider offers {_TIER_LABELS[requested_tier]} "
-                "(quality fallback is off)",
+                f"({_strict_reason(opts)})",
             )
     errors: dict[str, str] = {}
     #: Providers that answered "not there" (see _definitive_failure).
@@ -1576,7 +1601,11 @@ async def _download_one_pass_async(
                 f"Download timed out after {opts.timeout_s}s",
             )
 
-        usable = provider_cooldown.usable_providers(providers)
+        # Paused (said when it works again) or failing over and over (see
+        # core/provider_circuit.py): left out of the rotation for a while.
+        usable = provider_circuit.usable_providers(
+            provider_cooldown.usable_providers(providers)
+        )
         if attempt > 0:
             # A provider that answered "not there" is not asked again: the
             # log of a track no service carries showed every provider asked
@@ -1901,6 +1930,7 @@ async def _download_one_pass_async(
                     True,
                     time.monotonic() - provider_started_at,
                 )
+                provider_circuit.record_success(provider.name)
 
             if result.success:
                 if result.skipped:
@@ -1917,6 +1947,7 @@ async def _download_one_pass_async(
                     # would make a re-run of an already-complete album look
                     # like the provider had got dramatically faster.
                     await _record_provider_outcome(provider.name, True, 0.0)
+                    provider_circuit.record_success(provider.name)
                     return result
                 if opts.output_path and result.file_path:
                     _, ext = os.path.splitext(result.file_path)
@@ -1952,12 +1983,17 @@ async def _download_one_pass_async(
             errors[provider.name] = result.error or "unknown error"
             if _definitive_failure(result.error):
                 settled.add(provider.name)
-            await _record_provider_outcome(
-                provider.name,
-                False,
-                time.monotonic() - provider_started_at,
-                errors[provider.name],
-            )
+                # "Not there" is an answer: the provider itself works.
+                provider_circuit.record_success(provider.name)
+            elif not _is_tier_miss(opts, result.error):
+                provider_circuit.record_failure(provider.name, errors[provider.name])
+            if not _is_tier_miss(opts, result.error):
+                await _record_provider_outcome(
+                    provider.name,
+                    False,
+                    time.monotonic() - provider_started_at,
+                    errors[provider.name],
+                )
             safe_tqdm_write(
                 f"  ✗  [#{position}] {provider.name}  ·  {result.error}",
                 file=sys.stderr,
@@ -2707,6 +2743,8 @@ class MornyeDownloader:
     #: the same host is how a run earns a 429 before it has downloaded
     #: anything.
     TRACK_RESOLVE_CONCURRENCY = 8
+    #: Links resolved and downloaded per chunk in run_tracks_async (#302).
+    TRACK_RUN_CHUNK = 100
 
     async def run_tracks_async(
         self,
@@ -2739,16 +2777,6 @@ class MornyeDownloader:
         numbered as one batch they count 1..N in the order selected, which is
         what downloading the same tracks as a collection already did.
         """
-        tracks = await self._resolve_track_list_async(urls, prefetched)
-        if not tracks:
-            logger.warning(
-                "[downloader] No track could be resolved from %d link(s)",
-                len(urls),
-            )
-            return
-
-        pending = await self._resolve_isrc_bulk_async(tracks)
-        existing_paths = await self._library_matches_async(pending)
         # The full current listing rewrites the M3U only inside a library:
         # without library_dir (playlist subfolders off) the tracks already
         # downloaded are never looked up, and the rewrite would leave the
@@ -2756,19 +2784,49 @@ class MornyeDownloader:
         current_playlist = (
             self._opts.m3u_playlist_tracks if self._opts.library_dir else None
         )
-        playlist_existing_paths = (
-            await self._library_matches_async(current_playlist)
-            if current_playlist is not None
-            else None
-        )
         playlist_file = (
             "rewrite"
             if current_playlist is not None
             else "append" if self._opts.library_dir else None
         )
+
+        # Large selections go in chunks (issue #302). Every link used to be
+        # resolved — composer, ISRC, release date, library match — before the
+        # first download began: for 2,389 queued tracks that was 5–10 minutes
+        # with nothing downloading and nothing said. Each chunk now starts
+        # downloading as soon as its own tracks are resolved. Positions keep
+        # counting across chunks, so use_track_numbers still numbers 1..N.
+        chunk = max(1, int(self.TRACK_RUN_CHUNK))
+        results: dict[str, DownloadResult] = {}
+        failed: list[TrackMetadata] = []
+        resolved_any = False
+        position = 0
+        seen_ids: set[str] = set()
         try:
-            while True:
-                failed = await self._run_worker_async(
+            for start in range(0, len(urls), chunk):
+                tracks = [
+                    t
+                    for t in await self._resolve_track_list_async(
+                        urls[start : start + chunk], prefetched
+                    )
+                    if t.id not in seen_ids
+                ]
+                seen_ids.update(t.id for t in tracks)
+                if not tracks:
+                    continue
+                resolved_any = True
+                pending = await self._resolve_isrc_bulk_async(tracks)
+                existing_paths = await self._library_matches_async(pending)
+                # Read again per chunk: the previous chunk's downloads are
+                # in the library now, and the rewritten M3U must list them.
+                playlist_existing_paths = (
+                    await self._library_matches_async(current_playlist)
+                    if current_playlist is not None
+                    else None
+                )
+                positions = list(range(position + 1, position + len(pending) + 1))
+                position += len(pending)
+                failed += await self._run_worker_async(
                     pending,
                     "",
                     {},
@@ -2778,11 +2836,35 @@ class MornyeDownloader:
                     playlist_file=playlist_file,
                     playlist_tracks=current_playlist,
                     playlist_existing_paths=playlist_existing_paths,
+                    positions=positions,
                 )
-                if not loop_minutes or loop_minutes <= 0 or not failed:
-                    break
+                results.update(self._last_results)
+                self._last_results = dict(results)
+            if not resolved_any:
+                logger.warning(
+                    "[downloader] No track could be resolved from %d link(s)",
+                    len(urls),
+                )
+                return
+            while loop_minutes and loop_minutes > 0 and failed:
                 await asyncio.sleep(loop_minutes * 60)
-                pending = failed
+                failed = await self._run_worker_async(
+                    failed,
+                    "",
+                    {},
+                    False,
+                    False,
+                    existing_paths=await self._library_matches_async(failed),
+                    playlist_file=playlist_file,
+                    playlist_tracks=current_playlist,
+                    playlist_existing_paths=(
+                        await self._library_matches_async(current_playlist)
+                        if current_playlist is not None
+                        else None
+                    ),
+                )
+                results.update(self._last_results)
+                self._last_results = dict(results)
         finally:
             await _close_shared_browser_sessions()
 
@@ -3283,12 +3365,6 @@ class MornyeDownloader:
         is_youtube = url_host_matches(url, "youtube.com", "youtu.be")
         is_pandora = url_host_matches(url, "pandora.com", "pandora.app.link")
 
-        if url_host_has_label(url, "amazon"):
-            raise MornyeError(
-                ErrorKind.INVALID_URL,
-                "Amazon links cannot be inserted.",
-            )
-
         from ..core.extension_metadata import (
             ExtensionMetadataClient,
             parse_catalogue_url,
@@ -3748,6 +3824,7 @@ class MornyeDownloader:
         playlist_file: str | None = None,
         playlist_tracks: list[TrackMetadata] | None = None,
         playlist_existing_paths: dict[str, Path] | None = None,
+        positions: list[int] | None = None,
     ) -> list[TrackMetadata]:
         """Runs one worker over `tracks`.
 
@@ -3765,6 +3842,7 @@ class MornyeDownloader:
             is_album=is_album,
             is_playlist=is_playlist,
             existing_paths=existing_paths,
+            positions=positions,
         )
 
         failed_tuples = await worker.run_async()

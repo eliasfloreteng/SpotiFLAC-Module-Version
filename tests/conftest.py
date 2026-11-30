@@ -90,6 +90,18 @@ def _stand_in_parse_spotify_url(url: str) -> dict:
 
 
 @pytest.fixture(autouse=True)
+def _fresh_provider_circuits():
+    """Each test starts with every provider's circuit closed: the breaker
+    is process-wide, and fake providers failing in one test would otherwise
+    be skipped in the next."""
+    from mornye.core import provider_circuit
+
+    provider_circuit.reset()
+    yield
+    provider_circuit.reset()
+
+
+@pytest.fixture(autouse=True)
 def _spotify_url_parser_without_extension(monkeypatch):
     """Gives link-routing tests a parser when the extension is absent."""
     if os.environ.get("MORNYE_TEST_REAL_EXT_DIR") == "1":
@@ -319,3 +331,12 @@ def _capable_terminal(monkeypatch):
     monkeypatch.setenv("TERM", "xterm-256color")
     monkeypatch.delenv("NO_COLOR", raising=False)
     monkeypatch.delenv("MORNYE_PLAIN_TUI", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_share_auto_mount(monkeypatch):
+    """A share that is not mounted is mounted by Mornye (core/share_mount.py),
+    which runs osascript or gio and reads the saved network destinations:
+    never from a test. tests/test_share_mount.py calls the real function
+    through the reference it took at import time."""
+    monkeypatch.setattr("mornye.core.share_mount.auto_mount", lambda *a, **k: False)

@@ -446,6 +446,12 @@ class MornyeAPI(
             self._start_subscription_scheduler()
         except Exception as e:
             self.log(f"Could not start the subscription scheduler: {e}", "warn")
+        try:
+            # Fix Local Files' scheduled check of the download folder
+            # (core/local_autofix.py); idle unless it is switched on.
+            self._start_local_autofix_scheduler()
+        except Exception as e:
+            self.log(f"Could not start the auto-fix scheduler: {e}", "warn")
         # Mornye Link (api_mixins/link.py): back on if it was left on.
         self._link_autostart()
         app_version = self.app_version
@@ -1387,13 +1393,19 @@ class MornyeAPI(
         return str(Path.home())
 
     def get_network_shares(self) -> dict:
-        """Network shares this machine has mounted, for the library pickers."""
-        from .core.network_paths import describe_shares
+        """Network shares for the library pickers: `shares`, the ones this
+        machine has mounted; `direct`, the saved SMB/WebDAV destinations
+        not mounted, which the Player mounts or reads directly
+        (core/share_mount.py, core/network_library.py)."""
+        from .core.network_library import saved_libraries
+        from .core.network_paths import current_mounts, describe_shares
 
         try:
-            return {"ok": True, "shares": describe_shares()}
+            mounts = current_mounts()
+            direct = [] if self.owner else saved_libraries(mounts)
+            return {"ok": True, "shares": describe_shares(mounts), "direct": direct}
         except Exception as e:
-            return {"ok": False, "shares": [], "error": str(e)}
+            return {"ok": False, "shares": [], "direct": [], "error": str(e)}
 
     def browse_folder(self, path: str | None = None) -> dict:
         """List subdirectories and files for a folder, matching the web-mode /api/browse-folder payload."""
@@ -1532,6 +1544,45 @@ class MornyeAPI(
         except Exception as e:
             self.log(f"Failed showing {path}: {e}", "error")
             return {"ok": False, "error": str(e)}
+
+    def read_clipboard(self) -> dict[str, Any]:
+        """The system clipboard's text, for the text fields' right-click Paste.
+
+        pywebview takes the web view's own context menu away outside debug
+        mode, on every platform, so the window has no native Paste on a
+        right click; the frontend draws its own (js/menus.js, openTextFieldMenu) and asks
+        here, because the page's navigator.clipboard.readText() is either
+        refused or, in WKWebView, puts up a second "Paste" bubble.
+        Desktop only: not in webapp.ALLOWED_METHODS, as over --web it would
+        read the server's clipboard.
+        """
+        try:
+            if sys.platform == "darwin":
+                cmd = ["pbpaste"]
+            elif sys.platform == "win32":
+                cmd = [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Get-Clipboard -Raw",
+                ]
+            elif shutil.which("wl-paste"):
+                cmd = ["wl-paste", "--no-newline"]
+            else:
+                cmd = ["xclip", "-selection", "clipboard", "-o"]
+            kwargs: dict[str, Any] = {}
+            if sys.platform == "win32":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            out = subprocess.run(
+                cmd, capture_output=True, timeout=5, check=False, **kwargs
+            )
+            text = out.stdout.decode("utf-8", errors="replace")
+            if sys.platform == "win32" and text.endswith("\r\n"):
+                text = text[:-2]
+            return {"ok": out.returncode == 0, "text": text}
+        except Exception as e:
+            return {"ok": False, "text": "", "error": str(e)}
 
     def open_url(self, url) -> None:
         """Opens an http(s) URL in the user's browser.
