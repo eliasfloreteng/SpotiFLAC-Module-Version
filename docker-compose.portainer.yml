@@ -29,14 +29,6 @@ services:
     # command: ["--web", "--host", "0.0.0.0", "--port", "8000", "--web-multiuser"]
     # (create users first: docker exec mornye mornye --web-user-add NAME PASS)
 
-    # Who the container runs as: set PUID / PGID in the stack's environment
-    # variables. No root is involved. With the named volumes below this only
-    # works for the default 1000:1000 (that is who owns a fresh volume); for
-    # any other UID — or a bind mount that UID cannot write yet — use the
-    # root-assisted variant: `user: "0:0"` here, plus the PUID/PGID lines
-    # under `environment`. The entrypoint then chowns the data directories
-    # and drops to PUID:PGID before anything else runs.
-    user: "${PUID:-1000}:${PGID:-1000}"
     ports:
       # Host side is 8080, not 8000: on a Portainer host 8000 is taken by
       # Portainer itself (the Edge agent tunnel server). Container side stays
@@ -89,9 +81,13 @@ services:
       MORNYE_SUBSONIC_PASSWORD: "${MORNYE_SUBSONIC_PASSWORD:-}"
       MORNYE_SUBSONIC_API_KEY: "${MORNYE_SUBSONIC_API_KEY:-}"
 
-      # --- Identity (root-assisted variant only, see `user:` above) --------
-      # PUID: "${PUID:-1000}"
-      # PGID: "${PGID:-1000}"
+      # --- Identity --------------------------------------------------------
+      # Set PUID / PGID in the stack's environment variables. The entrypoint
+      # chowns the data directories to PUID:PGID and drops to them before
+      # anything else runs. Don't add `user:` as well: it starts the
+      # container unprivileged, and PUID/PGID can then not apply.
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
 
       # --- Storage ---------------------------------------------------------
       # All container paths; each must be (inside) a volume mounted below.
@@ -131,6 +127,11 @@ services:
       # --notify / --notify-url / --notify-token / --notify-chat-id /
       # --notify-on flags.
       MORNYE_NOTIFY: "${MORNYE_NOTIFY:-}"
+      # "Update now" in Mornye asks the watchtower service below to pull the
+      # new image and recreate this container (its HTTP API, never the
+      # Docker socket). Same value as WATCHTOWER_TOKEN; empty = no button,
+      # Mornye just tells you to update from the host.
+      MORNYE_WATCHTOWER_TOKEN: "${WATCHTOWER_TOKEN:-}"
       MORNYE_NOTIFY_URL: "${MORNYE_NOTIFY_URL:-}"
       MORNYE_NOTIFY_TOKEN: "${MORNYE_NOTIFY_TOKEN:-}"
       MORNYE_NOTIFY_CHAT_ID: "${MORNYE_NOTIFY_CHAT_ID:-}"
@@ -249,6 +250,14 @@ services:
       # e.g. "0 0 4 * * *" = every night at 04:00. Leave empty to use the
       # interval above.
       WATCHTOWER_SCHEDULE: "${WATCHTOWER_SCHEDULE:-}"
+      # HTTP API for Mornye's "Update now" button: set both
+      # WATCHTOWER_HTTP_API_UPDATE=true and a long random WATCHTOWER_TOKEN
+      # (Watchtower refuses to start with the API on and no token). It
+      # listens on 8080 inside the compose network only: no port published.
+      # Periodic polls keep running alongside it.
+      WATCHTOWER_HTTP_API_UPDATE: "${WATCHTOWER_HTTP_API_UPDATE:-false}"
+      WATCHTOWER_HTTP_API_TOKEN: "${WATCHTOWER_TOKEN:-}"
+      WATCHTOWER_HTTP_API_PERIODIC_POLLS: "true"
       # Log what it decided, not just what it changed.
       WATCHTOWER_INCLUDE_RESTARTING: "true"
       WATCHTOWER_LOG_LEVEL: "${WATCHTOWER_LOG_LEVEL:-info}"

@@ -290,6 +290,101 @@ async function openReleasePage() {
   }
 }
 
+// ── Self-update (core/self_update.py) ──────────────────────────────────
+// The badge no longer only opens the release page: Mornye updates itself
+// the way it was installed, and says which way that is before it starts.
+const UPDATE_HOW = {
+  'macos-app': 'the new .dmg is downloaded and Mornye.app is replaced; Mornye then reopens.',
+  'windows-installer': 'the new installer runs over this copy; Mornye then reopens.',
+  'windows-exe': 'Mornye-Windows.exe is replaced with the new one; Mornye then reopens.',
+  'appimage': 'the AppImage is replaced with the new one; Mornye then reopens.',
+  'binary': 'this Mornye file is replaced with the new one.',
+  pip: 'pip upgrades the mornye package.',
+  pipx: 'pipx upgrades Mornye.',
+  uv: 'uv upgrades the Mornye tool.',
+};
+let updateToastId = null;
+let updateCanRestart = false;
+
+async function openUpdateDialog() {
+  const api = window.pywebview?.api;
+  if (!api?.get_update_info) { openReleasePage(); return; }
+  let info;
+  try {
+    info = await api.get_update_info();
+  } catch (e) {
+    openReleasePage();
+    return;
+  }
+  if (!info?.latest) { toastMgr.error(info?.error || 'Could not check for updates.'); return; }
+  if (!info.available) { toastMgr.info(`Mornye ${info.current} is up to date.`); return; }
+  if (!info.auto) {
+    if (await askConfirm(info.hint || 'Download it from the release page.',
+      { title: `Mornye ${info.latest} is available`, ok: 'Open release page' })) openReleasePage();
+    return;
+  }
+  updateCanRestart = !!info.can_restart;
+  const how = UPDATE_HOW[info.mode] || 'Mornye replaces itself with the new version.';
+  if (!(await askConfirm(`Installed as: ${info.label}. To update, ${how}`,
+    { title: `Update Mornye ${info.current} → ${info.latest}?`, ok: 'Update now' }))) return;
+  let res;
+  try {
+    res = await api.start_update();
+  } catch (e) {
+    res = { status: 'error', error: String(e?.message || e) };
+  }
+  if (res?.status !== 'ok') { toastMgr.error(res?.error || 'Could not start the update.'); return; }
+  updateToastId = toastMgr.loading('Starting the update…', { title: 'Updating Mornye' });
+}
+
+window.app_update_progress = (p) => {
+  if (!p) return;
+  const text = p.percent >= 0 ? `${p.message} ${p.percent}%` : p.message;
+  const el = updateToastId && document.getElementById(updateToastId);
+  const msg = el && el.querySelector('.toast-message');
+  if (msg) msg.textContent = text;
+  else updateToastId = toastMgr.loading(text, { title: 'Updating Mornye' });
+};
+
+// Watchtower recreates the container this page talks to: wait until the
+// server has gone and answers again (or reports another version), then load
+// the new one. Ten minutes covers a slow image pull.
+async function waitForServerAndReload(message) {
+  const api = window.pywebview?.api;
+  const before = await api?.get_version?.().catch(() => '');
+  const toastId = toastMgr.loading(message, { title: 'Updating Mornye' });
+  let wentAway = false;
+  const deadline = Date.now() + 10 * 60 * 1000;
+  while (Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 3000));
+    let now = null;
+    try {
+      const res = await fetch('/api/get_version', { method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' }, body: '[]' });
+      if (res.ok) now = await res.json();
+    } catch (e) { /* server is down: the container is being replaced */ }
+    if (now === null) { wentAway = true; continue; }
+    const version = typeof now === 'object' && now !== null ? (now.result ?? now.version ?? '') : now;
+    if (wentAway || (version && before && version !== before)) { location.reload(); return; }
+  }
+  toastMgr.dismiss(toastId);
+  toastMgr.warning('Mornye did not come back yet. Reload the page in a while.');
+}
+
+window.app_update_finished = async (r) => {
+  if (updateToastId) toastMgr.dismiss(updateToastId);
+  updateToastId = null;
+  if (!r?.ok) { toastMgr.error(r?.message || 'The update failed.'); return; }
+  if (r.reload) { waitForServerAndReload(r.message); return; }
+  if (r.restart && updateCanRestart && window.pywebview?.api?.restart_after_update) {
+    if (await askConfirm(r.message, { title: 'Update installed', ok: 'Restart now', cancel: 'Later' })) {
+      window.pywebview.api.restart_after_update();
+    }
+    return;
+  }
+  toastMgr.success(r.message);
+};
+
 async function checkLatestVersion(currentVersion) {
   const normalizedCurrent = normalizeVersionString(currentVersion);
   if (!normalizedCurrent || normalizedCurrent === 'unknown' || normalizedCurrent === '...') return;
@@ -987,3 +1082,120 @@ function stopCurrentPreview() {
 // ── Pagination state ──────────────────────────────────────────────────────────
 let currentPage = 1;
 const TRACKS_PER_PAGE = 50;
+
+// ── Backup & Restore (api_mixins/backup.py) ─────────────────────────────────
+// A backup is one JSON file. Restoring shows each part of it with what it
+// would change here, and restores only the parts left ticked.
+let backupRestoreText = '';
+
+function backupDeviceSettings() {
+  const out = {};
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key) out[key] = localStorage.getItem(key) ?? '';
+    }
+  } catch {}
+  return out;
+}
+
+async function exportBackup() {
+  const btn = $('backup-export-btn');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiSafe(window.pywebview?.api?.export_backup?.(backupDeviceSettings()));
+    if (!res || res.status !== 'ok') {
+      toastMgr.error(res?.error || 'Could not make the backup.');
+      return;
+    }
+    const url = URL.createObjectURL(new Blob([res.text], { type: 'application/json;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = res.name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toastMgr.success('Backup saved.');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function pickBackupFile() {
+  const input = $('backup-file');
+  if (!input) return;
+  input.value = '';
+  input.click();
+}
+
+async function previewBackupFile(input) {
+  const file = input?.files?.[0];
+  if (!file) return;
+  let text = '';
+  try {
+    text = await file.text();
+  } catch {
+    toastMgr.error('The file could not be read.');
+    return;
+  }
+  const res = await apiSafe(window.pywebview?.api?.preview_backup?.(text));
+  if (!res || res.status !== 'ok') {
+    toastMgr.error(res?.error || 'This file is not a Mornye backup.');
+    return;
+  }
+  backupRestoreText = text;
+  const made = res.created_ms ? new Date(res.created_ms).toLocaleString() : '';
+  $('backup-meta').textContent = [file.name, made && `made ${made}`,
+    res.app_version && `Mornye ${res.app_version}`].filter(Boolean).join(' · ');
+  $('backup-sections').innerHTML = (res.sections || []).map(part => {
+    const empty = !part.count;
+    const items = (part.items || []).length
+      ? `<span class="backup-part-items">${part.items.map(escHtml).join(', ')}${part.count > part.items.length && part.id !== 'settings' ? '…' : ''}</span>`
+      : '';
+    return `<label class="backup-part${empty ? ' empty' : ''}">
+      <input type="checkbox" data-backup-part="${escHtml(part.id)}" ${empty ? 'disabled' : 'checked'} data-onchange="updateBackupRestoreButton()">
+      <span class="backup-part-name">${escHtml(part.label)}</span>
+      <span class="backup-part-detail">${escHtml(part.summary)} · ${escHtml(part.changes)}</span>
+      ${items}
+    </label>`;
+  }).join('');
+  updateBackupRestoreButton();
+  $('backup-modal').classList.remove('hidden');
+}
+
+function chosenBackupParts() {
+  return [...document.querySelectorAll('#backup-sections [data-backup-part]')]
+    .filter(box => box.checked && !box.disabled)
+    .map(box => box.dataset.backupPart);
+}
+
+function updateBackupRestoreButton() {
+  const btn = $('backup-restore-btn');
+  if (btn) btn.disabled = !chosenBackupParts().length;
+}
+
+function closeBackupRestore() {
+  backupRestoreText = '';
+  $('backup-modal')?.classList.add('hidden');
+}
+
+async function applyBackupRestore() {
+  const parts = chosenBackupParts();
+  if (!parts.length || !backupRestoreText) return;
+  const ok = await askConfirm('The chosen parts of the backup replace what you have now.',
+    { title: 'Restore this backup?', ok: 'Restore', cancel: 'Cancel', danger: true });
+  if (!ok) return;
+  const btn = $('backup-restore-btn');
+  if (btn) btn.disabled = true;
+  const res = await apiSafe(window.pywebview?.api?.restore_backup?.(backupRestoreText, parts));
+  if (!res || res.status !== 'ok') {
+    toastMgr.error(res?.error || 'The backup could not be restored.');
+    updateBackupRestoreButton();
+    return;
+  }
+  try {
+    for (const [key, value] of Object.entries(res.device || {})) localStorage.setItem(key, value);
+  } catch {}
+  closeBackupRestore();
+  toastMgr.success('Backup restored. Reloading…');
+  setTimeout(() => window.location.reload(), 900);
+}
