@@ -2503,6 +2503,7 @@ class MornyeAPI(
             announce=payload.get("session") == self._session_id,
             is_retry=retry_keys is not None,
             expected_generation=expected_generation,
+            described=bool(payload.get("described")),
         )
         return {"tracks": len(indices)}
 
@@ -2563,6 +2564,14 @@ class MornyeAPI(
             finish_event = threading.Event()
             self._active_download_events.add(stop_event)
             self._active_finish_events.add(finish_event)
+        from .core.job_queue import current_job
+
+        job = current_job()
+        if job is not None:
+            # A queued job (run_download_job, in the queue's worker): its own
+            # Cancel stops this batch, its Pause lets it finish what is in
+            # flight (core/job_queue.py, JobControl).
+            job.bind(stop=stop_event.set, finish=finish_event.set)
         lock_acquired = False
         try:
             self._await_download_slot(selected_indices)
@@ -2736,6 +2745,7 @@ class MornyeAPI(
         collection_name: str | None = None,
         announce: bool = True,
         is_retry: bool = False,
+        described: bool = False,
         stop_event: threading.Event | None = None,
         finish_event: threading.Event | None = None,
     ) -> None:
@@ -2748,6 +2758,11 @@ class MornyeAPI(
         app_background_download_finished instead of app_download_finished.
         `is_retry` keeps the failure list from growing back: a retry only
         updates the rows still listed (core/failed_tracks.py).
+        `described` marks tracks that arrived fully described (title,
+        artists, album, ISRC, the service they came from), the songs a
+        paired phone sends over Mornye Link: they are downloaded from that
+        metadata instead of being looked up again through a link, which a
+        track known only by another service's id does not have.
         """
         self._download_active.set()
         from .client import _CleanConsoleFormatter
@@ -3035,7 +3050,7 @@ class MornyeAPI(
                 # whole URL and minted `music.apple.com/track/{id}`, a path
                 # Apple Music does not have and the parser rejects.
                 from .core.models import TrackMetadata
-                from .core.tracklist import track_url
+                from .core.tracklist import described_track_key, track_url
 
                 for i in selected_indices:
                     t = (
@@ -3044,7 +3059,16 @@ class MornyeAPI(
                         else self.current_tracks[i]
                     )
                     t_url = track_url(t, source)
-                    if t_url:
+                    if described and isinstance(t, TrackMetadata):
+                        # Its own link, or none: track_url() would read an
+                        # id from another service (an Amazon ASIN) as a
+                        # Spotify one and mint a link that does not exist.
+                        # Nothing is looked up again either way: the
+                        # metadata it came with is what is downloaded.
+                        t_url = t.external_url or described_track_key(t, i)
+                        urls_to_download.append(t_url)
+                        prefetched[t_url] = t
+                    elif t_url:
                         urls_to_download.append(t_url)
                         if from_a_link and isinstance(t, TrackMetadata):
                             prefetched[t_url] = t
@@ -3123,6 +3147,13 @@ class MornyeAPI(
             )
             deferred_download_hooks: list[tuple[Any, Any]] = []
             post_delivery_hooks = [log_hook, failed_hook]
+            from .core.job_queue import current_job
+
+            queued_job = current_job()
+            if queued_job is not None:
+                # "7 of 12" for the queued job this batch is (Mornye Link's
+                # downloads.jobs reads it).
+                post_delivery_hooks.append(queued_job.track_finished)
             # Notifications configured by the environment (MORNYE_NOTIFY and
             # friends): a GUI or --web download has no --notify flag, and a
             # container is exactly where nobody watches the run (issue #254).
