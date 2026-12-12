@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mornye"
-version = "2.3.5"
+version = "2.3.6"
 description = "A Python module for metadata and user-configured music-provider extensions."
 readme = "README.md"
 # 3.11 is the floor because Pillow 13+ now requires it. This aligns the
 # package metadata, the formatter/mypy target, and the CI matrix with the
 # currently supported interpreter range.
 requires-python = ">=3.11"
-license = {text = "MIT"}
+license = "MIT"
 authors = [
     { name = "Mornye" }
 ]
